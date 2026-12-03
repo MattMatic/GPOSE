@@ -219,6 +219,11 @@ class HarfBuzzShaping {
     }
     return buffer;
   }
+  // Direction of the shaped output: a forced direction wins over the guess from the text
+  _isRtl(txt) {
+    const forced = (typeof this.direction === 'string') && (this.direction.length > 0);
+    return (forced ? this.direction : guessDirection(txt)) === 'rtl';
+  }
   shape(txt) {
     let buffer = this._createBuffer(txt);
     if (!this.hbFix) {
@@ -239,7 +244,7 @@ class HarfBuzzShaping {
       removeFunction(traceFuncPtr);
     }
     let result = buffer.json(this.font);
-    result.rtl = (guessDirection(txt) === 'rtl');
+    result.rtl = this._isRtl(txt);
     buffer.destroy();
     return result;
   }
@@ -394,7 +399,7 @@ class HarfBuzzShaping {
     const result = buffer.json(this.font);
     buffer.destroy();
 
-    result.rtl = (guessDirection(txt) === 'rtl');
+    result.rtl = this._isRtl(txt);
 
     if (traceKeep) {
       result.trace = trace;

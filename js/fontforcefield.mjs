@@ -129,14 +129,93 @@ class FontForceField {
   getBarCPath() {
     return this.bar.cpaths64;
   }
-  glyphsCanOverlap(gid1, gid2) {
-    const max = this.overlaps.length;
-    if (max == 0) return false;
-    for (let i=0; i<max; i++) {
-      const set = this.overlaps[i];
-      if (set.has(gid1) && set.has(gid2)) return true;
+  /*
+   * Find every place in a shaped word where a JSON `overlaps` rule matches.
+   * A rule is a sequence of glyph sets, matched in reading order (the glyph array
+   * reversed for RTL). Items must be adjacent, except that zero-advance marks may
+   * lie between them (a rule can still name, and match, such a mark).
+   *
+   * @param {array} shaping - HarfBuzz result with .rtl
+   * @return {array} of {rule: index into this.overlaps, indices: glyph array indices in reading order}
+   */
+  findOverlapMatches(shaping) {
+    const matches = [];
+    const max = shaping.length;
+    if (this.overlaps.length === 0 || max < 2) return matches;
+    const hbs = this.hbg.hbs;
+    const order = [];
+    for (let i=0; i<max; i++) order.push(shaping.rtl ? max-1-i : i);
+    const skippable = order.map(i => (shaping[i].ax === 0) && hbs.isGlyphMark(shaping[i].g));
+
+    this.overlaps.forEach((rule, ruleIndex) => {
+      const indices = [];
+      // Match rule[item] at `pos`, or further on past skippable marks
+      const extend = (item, pos) => {
+        for (let p=pos; p<max; p++) {
+          if (rule[item].has(shaping[order[p]].g)) {
+            indices.push(order[p]);
+            if (item === rule.length-1)
+              matches.push({rule: ruleIndex, indices: [...indices]});
+            else
+              extend(item+1, p+1);
+            indices.pop();
+          }
+          if (!skippable[p]) break;
+        }
+      };
+      for (let p=0; p<max; p++) {
+        if (!rule[0].has(shaping[order[p]].g)) continue;
+        indices.push(order[p]);
+        extend(1, p+1);
+        indices.pop();
+      }
+    });
+    return matches;
+  }
+  /*
+   * The glyph index pairs that the `overlaps` rules allow to collide: all pairs within
+   * each matched run. Marks that were skipped over are not part of the run.
+   * @return {Set} of keys `i1 * shaping.length + i2`, with i1 < i2
+   */
+  overlapExemptions(shaping) {
+    const exempt = new Set();
+    const max = shaping.length;
+    for (const match of this.findOverlapMatches(shaping)) {
+      for (const a of match.indices) {
+        for (const b of match.indices) {
+          if (a < b) exempt.add(a*max + b);
+        }
+      }
     }
-    return false;
+    return exempt;
+  }
+  /*
+   * How many of the shaped words each rule matches, to show up rules that never apply
+   * @param {array} shapings - array of HarfBuzz results
+   * @return {array} of {src, words}, in the same order as the JSON `overlaps`
+   */
+  countOverlapMatches(shapings) {
+    const counts = this.overlaps.map(rule => ({src: rule.src, words: 0}));
+    for (const shaping of shapings) {
+      const matched = new Set(this.findOverlapMatches(shaping).map(m => m.rule));
+      matched.forEach(k => counts[k].words++);
+    }
+    return counts;
+  }
+  /*
+   * The attachment that makes a pair "mark against base": the mark is attached to the
+   * other glyph, or to a glyph that is cursively joined to the other one
+   * @return {array} [index of the mark, index of the glyph it is tested against], or undefined
+   */
+  findMarkBase(i1, i2, marks, cursives) {
+    if (!marks) return undefined;
+    const direct = marks.findPair(i1, i2);
+    if (direct) return direct;
+    for (const [mark, base] of marks.marks) {
+      if (mark === i1 && cursives?.hasPair(i2, base)) return [i1, i2];
+      if (mark === i2 && cursives?.hasPair(i1, base)) return [i2, i1];
+    }
+    return undefined;
   }
   /*
    * @param {array} shaping - the result from HarfBuzzShaping, with delta applied
@@ -161,6 +240,7 @@ class FontForceField {
 
     const max = shaping.length;
     const thisObj = this;
+    const exempt = this.overlapExemptions(shaping);
 
     // Collect the per-glyph 'far' fields and merge them with a single batch
     // union call, rather than N sequential .unionWith() calls each re-processing
@@ -196,10 +276,15 @@ class FontForceField {
       return baseNear.collisionCPath(mark.gf.getField());
     }
 
+    // Glyph indexes of the marks that are attached to something
+    const attachedMarks = new Set((marks?.marks ?? []).map(pair => pair[0]));
+    // A glyph's own `cl` setting, or the JSON default when it has none
+    const allowsCluster = (gid) => thisObj.getGlyphData(gid)?.clusterOverlap ?? thisObj.defaults.clusterOverlap;
+
     function isClusterOverlap(i1, e1, i2, e2) {
       if (e1.cl != e2.cl) return false;
-      // Check whether e1.g or e2.g are in the JSON set that allow same cluster overlaps
-      return (thisObj.getGlyphData(e1.g)?.clusterOverlap && thisObj.getGlyphData(e2.g)?.clusterOverlap);
+      if (!attachedMarks.has(i1) && !attachedMarks.has(i2)) return false;
+      return !!(allowsCluster(e1.g) && allowsCluster(e2.g));
     }
 
     const collisionParts = [];
@@ -207,24 +292,18 @@ class FontForceField {
 
     function processPair(i1, e1, i2, e2) {
       if (cursives && cursives.hasPair(i1, i2)) return; // Allowed to overlap
-      if (thisObj.glyphsCanOverlap(e1.g, e2.g)) return; // Allowed to overlap by the JSON rule
+      if (exempt.has(i1*max + i2)) return; // Allowed to overlap by a JSON rule
       let collision;
-      const markPair = marks && marks.findPair(i1, i2);
-      if (markPair &&
-          (
-            (i1==markPair[1]) || (i2==markPair[1]) ||
-            (cursives.hasPair(i1, markPair[1])) ||
-            (cursives.hasPair(i2, markPair[1]))
-          ))
-      {
-        collision = getMarkCollision(i1, e1, i2, e2, markPair);
+      const markBase = thisObj.findMarkBase(i1, i2, marks, cursives);
+      if (markBase) {
+        collision = getMarkCollision(i1, e1, i2, e2, markBase);
       } else {
         // Check if both are part of the 'bar' set for Indic
         if (thisObj.glyphInBars(e1.g) && thisObj.glyphInBars(e2.g)) {
           collision = e1.gf.getField('nearBar').collisionCPath(e2.gf.getField('nearBar'));
         }
         else
-        if (markPair && isClusterOverlap(i1,e1, i2,e2)) {
+        if (isClusterOverlap(i1,e1, i2,e2)) {
           // Allowed to overlap
         }
         else {
@@ -720,14 +799,17 @@ class FontForceField {
     }
     return res;
   }
+  // Each entry is a sequence: one glyph set per item, in the order they are read
   jsonSetOverlaps(overlapsArray) {
     this.overlaps = [];
     const size = overlapsArray.length;
     for (let i=0; i<size; i++) {
       const a = overlapsArray[i];
-      const obj = new Set(this.gidArrayExpand(a));
-      obj.src = String(a);
-      this.overlaps.push(obj);
+      if (!Array.isArray(a) || a.length < 2)
+        throw new Error(`Overlaps entry "${a}" needs a sequence of at least two items`);
+      const rule = a.map(item => new Set(this.gidArrayExpand([item])));
+      rule.src = String(a);
+      this.overlaps.push(rule);
     }
   }
   jsonSetFarValues(arr) {
