@@ -267,6 +267,8 @@ window.fff = fff;
 window.FORCEFIELD_QUALITY = FORCEFIELD_QUALITY;
 window.clipperGC = clipperGC;
 window.JSON5 = JSON5;
+window.CursivesSets = CursivesSets; // used to rebuild shaping from a GPOSE ZIP
+window.MarksSets = MarksSets;
 window.checkRulesFormat = checkRulesFormat;
 window.resolveRules = resolveRules;
 window.buildRulesByGID = buildRulesByGID;
@@ -916,6 +918,16 @@ function DateTimeForFilename() {
          d.slice(11,13)+d.slice(14,16)+d.slice(17,19);
 }
 
+// Font name + version for save filenames, e.g. "Noto-Sans-Arabic.v2.013"
+// The name table version is usually "Version 2.013; ttfautohint ..." - keep just the number.
+function FontTagForFilename() {
+  const name = (hbs.getFontFullName() ?? '')
+    .replace(/[^A-Za-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'font';
+  const m = (hbs.getFontVersion() ?? '').match(/\d+(?:\.\d+)*/);
+  return m ? `${name}.v${m[0]}` : name;
+}
+
 function createDeltaJson(use5 = true, deltaOptions = {}) {
   const da = wordList.createDeltaArrayForSave(deltaOptions);
   const gpose = {
@@ -941,7 +953,7 @@ function createDeltaJson(use5 = true, deltaOptions = {}) {
 
 function saveDeltaFile() {  
   const json = createDeltaJson();
-  saveTextToFile(json, `gpos-editor.${DateTimeForFilename()}.gpose`);
+  saveTextToFile(json, `gpos-editor.${FontTagForFilename()}.${DateTimeForFilename()}.gpose`);
 }
 
 async function createFontInfoObject() {
@@ -1027,6 +1039,7 @@ async function saveHarfBuzzData(options={}) {
       file: fontFile.filename,
       name: hbs.getFontFullName(),
       version: hbs.getFontVersion(),
+      hash: await getFontHashSafe(), // SHA-256 of the font file: lets a ZIP load reuse this shaping
       script: hbs.script,
       language: hbs.language,
     };
@@ -1079,7 +1092,7 @@ async function saveHarfBuzzData(options={}) {
             }
           });
   await progressPanel.setProgress(2);
-  saveAs(zipBlob, `gpos-editor.${DateTimeForFilename()}.${fileNameHint}.zip`);
+  saveAs(zipBlob, `gpos-editor.${FontTagForFilename()}.${DateTimeForFilename()}.${fileNameHint}.zip`);
   await progressPanel.done();
 }
 
@@ -1191,14 +1204,127 @@ function saveDeltaRemoved() {
   saveTextToFile(JSON.stringify(_deltaRemoved, null, 1), 'delta-removed.json')  
 }
 
+// Read the delta text from a .gpose file, or from data/delta.json inside a
+// GPOSE "Save ZIP" export. Throws with a readable message on failure.
+async function readGposeText(file) {
+  const fileName = file.name.toLowerCase();
+  if (fileName.endsWith('.gpose')) return await file.text();
+  if (!fileName.endsWith('.zip')) throw new Error('Not a .GPOSE or .ZIP file');
+  const { deltaText } = await readGposeZip(file, {withWords:false});
+  if (!deltaText) throw new Error('ZIP delta is empty (subset export?)');
+  return deltaText;
+}
+
+// Unpack a GPOSE "Save ZIP" export, showing progress.
+// Returns { deltaText, words, wordFileName, hbData }:
+//   deltaText    - data/delta.json text, or null when its delta array is empty (subset export)
+//   words        - the word list, in saved order, from data/harfbuzz.json
+//                  (or harfbuzz.5.json / harfbuzz.txt); null if none of those is present
+//   wordFileName - the original word list filename recorded in the ZIP, if any
+//   hbData       - {font, data} from harfbuzz.json: the saved shaping of every word,
+//                  so Process can skip reshaping (see hbFromZipData); null if absent
+async function readGposeZip(file, options={}) {
+  const { withWords=true } = options;
+  await progressPanel.start(100, 'Reading ZIP');
+  try {
+    const zip = await JSZip.loadAsync(file);
+    const deltaEntry = zip.file('data/delta.json');
+    if (!deltaEntry) throw new Error('ZIP has no data/delta.json (not a GPOSE ZIP export?)');
+    progressPanel.setMessage('Reading ZIP delta');
+    let deltaText = await deltaEntry.async('string', m => progressPanel.setProgress(Math.floor(m.percent)));
+    if (!(JSON5.parse(deltaText).delta?.length > 0)) deltaText = null;
+
+    let words = null, wordFileName, hbData = null;
+    if (withWords) {
+      const hbEntry = zip.file('data/harfbuzz.json') ?? zip.file('data/harfbuzz.5.json');
+      if (hbEntry) {
+        progressPanel.setMessage('Reading ZIP shaping');
+        const txt = await hbEntry.async('string', m => progressPanel.setProgress(Math.floor(m.percent)));
+        progressPanel.setMessage('Parsing ZIP shaping');
+        await progressPanel.setProgress(100);
+        const hbJson = hbEntry.name.endsWith('.5.json') ? JSON5.parse(txt) : JSON.parse(txt);
+        const data = (hbJson.data ?? []).filter(d => d.w);
+        words = data.map(d => d.w);
+        wordFileName = hbJson.words?.file;
+        hbData = { font: hbJson.font ?? {}, data };
+      } else {
+        const txtEntry = zip.file('data/harfbuzz.txt');
+        if (txtEntry) {
+          // Lines are "word\t<glyph data>"; the header lines start with "\t#"
+          progressPanel.setMessage('Reading ZIP words');
+          const lines = (await txtEntry.async('string', m => progressPanel.setProgress(Math.floor(m.percent)))).split(/\r?\n/);
+          words = lines.map(l => l.split('\t')[0]).filter(w => w);
+          const m = lines.find(l => l.startsWith('\t# WORDFILE:'));
+          if (m) wordFileName = m.replace('\t# WORDFILE:', '').trim();
+        }
+      }
+      if (words && words.length === 0) words = null;
+    }
+    return { deltaText, words, wordFileName, hbData };
+  } finally {
+    await progressPanel.done();
+  }
+}
+
+// crypto.subtle only exists in a secure context (https / localhost), so this can be undefined
+async function getFontHashSafe() {
+  try {
+    return await hbs.getFontHash();
+  } catch (e) {
+    console.warn('Font hash unavailable', e);
+    return undefined;
+  }
+}
+
+// The shaping saved in a ZIP is reusable only if it was made with exactly this font
+// (same SHA-256) and the same script/language - which come from the force field JSON,
+// so a JSON edit since the save can change them. Returns '' if reusable, else the reason.
+async function zipShapingMismatch(font) {
+  if (!font?.hash) return 'ZIP has no font hash (older export)';
+  const hash = await getFontHashSafe();
+  if (!hash) return 'cannot hash the loaded font';
+  if (font.hash !== hash) return 'font file differs from the one the ZIP was saved with';
+  if ((font.script ?? null) !== (hbs.script ?? null)) return `script differs (${font.script} vs ${hbs.script})`;
+  if ((font.language ?? null) !== (hbs.language ?? null)) return `language differs (${font.language} vs ${hbs.language})`;
+  return '';
+}
+
+// Rebuild a word's HarfBuzz shaping (WordListEntry.hb) from a harfbuzz.json data entry,
+// the inverse of saveHarfBuzzData(): d = [RTL arrow] "gposGid,dx,dy,ax,ay,cl,g;" per glyph,
+// am/ac = mark/cursive pairs as written by reverseIndexesToArray() (so reverse them back).
+function hbFromZipData(e) {
+  const RTL = String.fromCodePoint(0x2190);
+  let s = e.d ?? '';
+  const rtl = s.startsWith(RTL);
+  if (rtl) s = s.slice(RTL.length);
+  const hb = [];
+  for (const part of s.split(';')) {
+    if (!part) continue;
+    const [gid, dx, dy, ax, ay, cl, g] = part.split(',').map(Number);
+    const ge = {g, cl, ax, ay, dx, dy};
+    if (gid !== g) ge.gP = gid;
+    hb.push(ge);
+  }
+  hb.rtl = rtl;
+  const n = hb.length;
+  const pairs = (txt) => (txt ? txt.split(' ') : []).map(p => p.split(',').map(x => n - Number(x) - 1));
+  const marks = new MarksSets();
+  pairs(e.am).forEach(([a, b]) => marks.addPair(a, b));
+  const cursives = new CursivesSets();
+  pairs(e.ac).forEach(([a, b]) => cursives.addPair(a, b));
+  hb.attachments = { cursives, marks };
+  return hb;
+}
+
 async function loadDeltaFileLoad(file) {
   if (!file) return;
-  const fileName = file.name.toLowerCase();
-  if (!fileName.endsWith('.gpose')) {
-    window.alert('Not a .GPOSE delta file');
+  let txt;
+  try {
+    txt = await readGposeText(file);
+  } catch (e) {
+    window.alert(e.message ?? e);
     return;
   }
-  const txt = await file.text();
   loadDeltaFileProcess(txt);
 }
 
@@ -2054,11 +2180,31 @@ async function handleDropJSON(fileObject) {
 async function handleDropGpose(fileObject) {
   const file = fileObject.file;
   const filename = fileObject.filename;
-  const jsonText = await file.text();
   ddGPOSEFileName.innerText = filename;
-  //loadDeltaFileLoad(file);
-  gposeFile.text = await file.text();
-  ddGPOSEFileResult.innerHTML = `Loaded`;
+  try {
+    if (filename.endsWith('.zip')) {
+      const { deltaText, words: zipWords, wordFileName, hbData } = await readGposeZip(file);
+      if (!deltaText && !zipWords) throw new Error('ZIP has no delta and no word list');
+      gposeFile.text = deltaText ?? undefined;
+      gposeFile.hbData = hbData ?? undefined; // saved shaping, reused by Process if the font hash matches
+      // The ZIP carries the word list: use it unless a .TXT word list was dropped
+      if (zipWords && !(wordListFile?.loaded && !wordListFile.fromZip)) {
+        words = zipWords;
+        wordListFile = {file, filename: wordFileName ?? filename, fromZip: true, loaded: true};
+        ddWordListFileName.innerText = `${wordListFile.filename} (from ZIP)`;
+        ddWordListFileResult.innerHTML = `${words.length} words`;
+        decideButtonProcessEnable();
+      }
+    } else {
+      gposeFile.text = await readGposeText(file);
+    }
+  } catch (e) {
+    ddGPOSEFileResult.innerHTML = `<font color='red'>${e.message ?? e}</font>`;
+    console.error(e);
+    gposeFile = undefined;
+    return;
+  }
+  ddGPOSEFileResult.innerHTML = gposeFile.text ? `Loaded` : `Loaded (word list only, no delta)`;
 }
 
 async function handleDropFiles(file, event, files) {
@@ -2072,12 +2218,12 @@ async function handleDropFiles(file, event, files) {
     else
     if (filename.endsWith('.json')) jsonFile = {file:file, filename:filename};
     else
-    if (filename.endsWith('.gpose')) gposeFile = {file:file, filename:filename};
+    if (filename.endsWith('.gpose') || filename.endsWith('.zip')) gposeFile = {file:file, filename:filename};
     else
       window.alert(`File extension "${filename}" not known`);
   }
   // Order of processing is important - JSON **must** be after the TTF
-  if (wordListFile)  await handleDropTXT(wordListFile);
+  if (wordListFile && !wordListFile.fromZip) await handleDropTXT(wordListFile);
   if (fontFile)      await handleDropTTF(fontFile);
   if (jsonFile)      await handleDropJSON(jsonFile);
   if (gposeFile)     await handleDropGpose(gposeFile);
@@ -2094,32 +2240,90 @@ async function processWordsInitial() {
   }
   await progressPanel.done();
 
+  // A GPOSE ZIP carries every word's shaping. Reuse it (skipping HarfBuzz) when it
+  // was made with this exact font + script/language; evaluation always reruns, since
+  // the force field JSON is not in the ZIP and may have changed since the save.
+  let zipShaping = null;  // word -> {hb, dir}
+  let zipDelta = null;    // word -> delta entry, applied in the same pass as the evaluation
+  let deltaText = gposeFile?.text;
+  if (gposeFile?.hbData) {
+    const why = await zipShapingMismatch(gposeFile.hbData.font);
+    if (why) {
+      console.warn(`ZIP shaping not reused, reshaping all words: ${why}`);
+    } else {
+      const data = gposeFile.hbData.data;
+      await progressPanel.start(data.length, 'Restoring shaping');
+      zipShaping = new Map();
+      for (let i=0; i<data.length; i++) {
+        zipShaping.set(data[i].w, { hb: hbFromZipData(data[i]), dir: data[i].dir });
+        await progressPanel.setProgress(i);
+      }
+      await progressPanel.done();
+      if (deltaText) {
+        // Delta entries for words with reused shaping go straight into the evaluate jobs;
+        // the rest (new words, a changed direction) go through loadDeltaFileProcess as before.
+        const rest = [];
+        zipDelta = new Map();
+        for (const de of JSON5.parse(deltaText).delta) {
+          const z = zipShaping.get(de.w);
+          if (z && wordList.findWord(de.w) && ((de.dir ?? null) === (z.dir ?? null))) zipDelta.set(de.w, de);
+          else rest.push(de);
+        }
+        deltaText = rest.length > 0 ? JSON.stringify({delta: rest}) : null;
+      }
+    }
+    delete gposeFile.hbData;
+  }
+
   max = wordList.length();
   const tShapingStart = performance.now();
-  await progressPanel.start(max, 'Shaping');
+  await progressPanel.start(max, zipShaping ? 'Evaluating' : 'Shaping');
   const shapingPool = await getShapePool();
   if (shapingPool) {
     const jobs = [];
     for (let i=0; i<max; i++) {
       const entry = wordList.get(i);
-      jobs.push({ ref: i, word: entry.w, direction: entry.getDirection(), needsShape: true, gposGids: true });
+      const z = zipShaping?.get(entry.w);
+      if (z) {
+        entry.setDirection(z.dir);
+        jobs.push({ ref: i, word: entry.w, direction: entry.getDirection(), needsShape: false, hb: z.hb, deltaOverrides: zipDelta?.get(entry.w)?.d });
+      } else {
+        jobs.push({ ref: i, word: entry.w, direction: entry.getDirection(), needsShape: true, gposGids: true });
+      }
     }
     const results = await shapingPool.process(jobs, evaluateOptions, (done) => progressPanel.setProgress(done));
     results.forEach((r, ref) => applyShapeResult(wordList.get(ref), r));
   } else {
     for (let i=0; i<max; i++) {
-      wordList.shape(i, true);
+      const entry = wordList.get(i);
+      const z = zipShaping?.get(entry.w);
+      if (z) {
+        entry.setDirection(z.dir);
+        entry.hb = z.hb;
+        entry.ev = null;
+        entry.clearDelta();
+        (zipDelta?.get(entry.w)?.d ?? []).forEach(ed => {
+          const wed = entry.delta[ed.i];
+          if (!wed) return;
+          if (typeof ed.dx === 'number') wed.dx = ed.dx;
+          if (typeof ed.dy === 'number') wed.dy = ed.dy;
+          if (typeof ed.ax === 'number') wed.ax = ed.ax;
+        });
+      } else {
+        wordList.shape(i, true);
+      }
       wordList.evaluate(i, evaluateOptions);
       await progressPanel.setProgress(i);
       if (progressPanel.aborted()) break;
     }
   }
   await progressPanel.done();
-  console.log(`processWordsInitial: Shaping phase total ${(performance.now() - tShapingStart).toFixed(0)}ms`);
+  console.log(`processWordsInitial: ${zipShaping ? `Evaluate (${zipShaping.size} shapings from ZIP)` : 'Shaping'} phase total ${(performance.now() - tShapingStart).toFixed(0)}ms`);
 
-  if (gposeFile) {
+  if (gposeFile?.text) {
+    // Always run this (even with nothing left to apply) - it also builds the delta choices
     const tGposeStart = performance.now();
-    await loadDeltaFileProcess(gposeFile.text, false);
+    await loadDeltaFileProcess(deltaText ?? JSON.stringify({delta: []}), false);
     delete gposeFile.text;
     console.log(`processWordsInitial: gpose Apply phase total ${(performance.now() - tGposeStart).toFixed(0)}ms`);
   }
@@ -2773,7 +2977,7 @@ function buildPatternBins() {
     <tr>
       <td width='15%'>1. Word List</td>
       <td width='25%' id='ddWordListFile'>
-        Drag Word List .TXT file
+        Drag Word List .TXT file<br/>(or a GPOSE .ZIP in step 4)
       </td>
       <td width='30%'>
         <span id='ddWordListFileName'></span>
@@ -2801,7 +3005,7 @@ function buildPatternBins() {
     <tr>
       <td>4. GPOSE file (optional)</td>
       <td id='ddJSONFile'>
-        Drag .GPOSE file
+        Drag .GPOSE or .ZIP file
         <br/><input type='checkbox' id='cbAppend'><label for='cbAppend'>Append New Words</label></input>
       </td>
       <td><span id='ddGPOSEFileName'></span></td>
@@ -3087,7 +3291,7 @@ let inpPatternMRU = TextareaMRU.attach(inpPattern, {
 
 </script>
 
-<br/>2026-12-01 1615
+<br/>2026-12-03 0924
 </body>
 
 
