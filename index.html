@@ -1000,9 +1000,15 @@ async function saveHarfBuzzData(options={}) {
   txt += `\t# FONTFILE: ${fontFile.filename}\n`;
   txt += `\t# FONTNAME: ${hbs.getFontFullName()}\n`;
   txt += `\t# FONTVERS: ${hbs.getFontVersion()}\n`;
+  txt += `\t# FFFFILE:  ${jsonFile.filename}\n`;
   txt += `\t# WORDFILE: ${wordListFile.filename}\n`;
   txt += `\t# WORDS:    ${wordList.length()}\n`;
   zip.file('info.txt', txt);
+
+  // The force field JSON as currently applied (including any JSON Editor changes),
+  // so loading this ZIP can restore it. JSON5 text, comments kept.
+  const fffText = getLastJsonText();
+  if (fffText) zip.file('data/forcefield.json5', fffText);
 
   function entryToHbTxt(entry) {
     let txt = '';
@@ -1046,6 +1052,9 @@ async function saveHarfBuzzData(options={}) {
     hbJson.words = {
       file: wordListFile.filename,
       count: max,
+    };
+    hbJson.fff = {
+      file: jsonFile.filename, // its text is data/forcefield.json5
     };
     hbJson.data = [];
     await progressPanel.start(max, 'HarfBuzz JSON');
@@ -1223,6 +1232,8 @@ async function readGposeText(file) {
 //   wordFileName - the original word list filename recorded in the ZIP, if any
 //   hbData       - {font, data} from harfbuzz.json: the saved shaping of every word,
 //                  so Process can skip reshaping (see hbFromZipData); null if absent
+//   fffText      - the force field JSON (data/forcefield.json5) the ZIP was saved with, or null
+//   fffFileName  - its original filename, if recorded
 async function readGposeZip(file, options={}) {
   const { withWords=true } = options;
   await progressPanel.start(100, 'Reading ZIP');
@@ -1234,8 +1245,10 @@ async function readGposeZip(file, options={}) {
     let deltaText = await deltaEntry.async('string', m => progressPanel.setProgress(Math.floor(m.percent)));
     if (!(JSON5.parse(deltaText).delta?.length > 0)) deltaText = null;
 
-    let words = null, wordFileName, hbData = null;
+    let words = null, wordFileName, hbData = null, fffText = null, fffFileName;
     if (withWords) {
+      const fffEntry = zip.file('data/forcefield.json5');
+      if (fffEntry) fffText = await fffEntry.async('string');
       const hbEntry = zip.file('data/harfbuzz.json') ?? zip.file('data/harfbuzz.5.json');
       if (hbEntry) {
         progressPanel.setMessage('Reading ZIP shaping');
@@ -1246,6 +1259,7 @@ async function readGposeZip(file, options={}) {
         const data = (hbJson.data ?? []).filter(d => d.w);
         words = data.map(d => d.w);
         wordFileName = hbJson.words?.file;
+        fffFileName = hbJson.fff?.file;
         hbData = { font: hbJson.font ?? {}, data };
       } else {
         const txtEntry = zip.file('data/harfbuzz.txt');
@@ -1260,7 +1274,7 @@ async function readGposeZip(file, options={}) {
       }
       if (words && words.length === 0) words = null;
     }
-    return { deltaText, words, wordFileName, hbData };
+    return { deltaText, words, wordFileName, hbData, fffText, fffFileName };
   } finally {
     await progressPanel.done();
   }
@@ -2162,7 +2176,7 @@ async function handleDropJSON(fileObject) {
   const file = fileObject.file;
   const filename = fileObject.filename;
   const jsonText = await file.text();
-  ddJSONFileName.innerText = filename;
+  ddJSONFileName.innerText = fileObject.fromZip ? `${filename} (from ZIP)` : filename;
   try {
     fff.applyJsonText(jsonText);
   }
@@ -2183,7 +2197,7 @@ async function handleDropGpose(fileObject) {
   ddGPOSEFileName.innerText = filename;
   try {
     if (filename.endsWith('.zip')) {
-      const { deltaText, words: zipWords, wordFileName, hbData } = await readGposeZip(file);
+      const { deltaText, words: zipWords, wordFileName, hbData, fffText, fffFileName } = await readGposeZip(file);
       if (!deltaText && !zipWords) throw new Error('ZIP has no delta and no word list');
       gposeFile.text = deltaText ?? undefined;
       gposeFile.hbData = hbData ?? undefined; // saved shaping, reused by Process if the font hash matches
@@ -2194,6 +2208,21 @@ async function handleDropGpose(fileObject) {
         ddWordListFileName.innerText = `${wordListFile.filename} (from ZIP)`;
         ddWordListFileResult.innerHTML = `${words.length} words`;
         decideButtonProcessEnable();
+      }
+      // ...and the force field JSON it was saved with: use it unless a .JSON was dropped.
+      // It is wrapped as a File so handleDropFiles re-applies it after a later font drop,
+      // exactly like a dropped .JSON (it must be applied after the font).
+      // (Skipped when this same ZIP's JSON is already applied, so a later drop doesn't re-apply it.)
+      const useZipJson = fffText && (!jsonFile || (jsonFile.fromZip && !(jsonFile.loaded && jsonFile.zip === file)));
+      if (useZipJson) {
+        const name = fffFileName ?? 'forcefield.json5';
+        jsonFile = {file: new File([fffText], name), filename: name, fromZip: true, zip: file};
+        if (fontFile?.loaded) {
+          await handleDropJSON(jsonFile);
+        } else {
+          ddJSONFileResult.innerHTML = `Waiting for the font`;
+        }
+        ddJSONFileName.innerText = `${name} (from ZIP)`;
       }
     } else {
       gposeFile.text = await readGposeText(file);
@@ -2208,7 +2237,7 @@ async function handleDropGpose(fileObject) {
 }
 
 async function handleDropFiles(file, event, files) {
-
+  let gposeDropped = false;
   for (let i=0; i<files.length; i++) {
     file = files[i];
     const filename = file.name.toLowerCase();
@@ -2216,9 +2245,10 @@ async function handleDropFiles(file, event, files) {
     else
     if (filename.endsWith('.ttf')) fontFile = {file:file, filename:filename};
     else
-    if (filename.endsWith('.json')) jsonFile = {file:file, filename:filename};
+    // A dropped JSON always replaces one taken from a GPOSE ZIP (to update it on a new run)
+    if (filename.endsWith('.json') || filename.endsWith('.json5')) jsonFile = {file:file, filename:filename};
     else
-    if (filename.endsWith('.gpose') || filename.endsWith('.zip')) gposeFile = {file:file, filename:filename};
+    if (filename.endsWith('.gpose') || filename.endsWith('.zip')) { gposeFile = {file:file, filename:filename}; gposeDropped = true; }
     else
       window.alert(`File extension "${filename}" not known`);
   }
@@ -2226,7 +2256,9 @@ async function handleDropFiles(file, event, files) {
   if (wordListFile && !wordListFile.fromZip) await handleDropTXT(wordListFile);
   if (fontFile)      await handleDropTTF(fontFile);
   if (jsonFile)      await handleDropJSON(jsonFile);
-  if (gposeFile)     await handleDropGpose(gposeFile);
+  // Only (re)read the GPOSE/ZIP when it is in this drop: re-reading a big ZIP on every
+  // later drop is slow, and a ZIP's JSON (if used) is already in jsonFile for the line above.
+  if (gposeFile && gposeDropped) await handleDropGpose(gposeFile);
 }
 
 async function processWordsInitial() {
@@ -2997,7 +3029,7 @@ function buildPatternBins() {
     <tr>
       <td>3. Force Field JSON</td>
       <td id='ddJSONFile'>
-        Drag .JSON file
+        Drag .JSON file<br/>(or a GPOSE .ZIP in step 4)
       </td>
       <td><span id='ddJSONFileName'></span></td>
       <td><span id='ddJSONFileResult'></span></td>
@@ -3291,7 +3323,7 @@ let inpPatternMRU = TextareaMRU.attach(inpPattern, {
 
 </script>
 
-<br/>2026-12-03 0924
+<br/>2026-12-03 0939
 </body>
 
 
