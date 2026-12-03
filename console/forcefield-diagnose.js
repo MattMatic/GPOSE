@@ -7,8 +7,10 @@
 //   1. attachment indexes   - do the cursive / mark index sets in the shaping result line up with the glyphs (marks are
 //                             marks, cursive neighbours are neighbours)? A word with a ZWNJ is the usual suspect.
 //   2. stored v fresh       - is the evaluation the app holds for the word (entry.ev) the same as one made now?
-//   3. exemptions           - the pair is skipped as "same cursive set" or by a JSON "overlaps" rule
-//   4. the test that is used - near v near, or for a mark and its base nearBase v near (the smaller field)
+//   3. exemptions           - the pair is skipped as "same cursive set" or by a JSON "overlaps" sequence rule
+//                             (and, over the whole word list, which "overlaps" rules never match any word)
+//   4. the test that is used - near v near, or for a mark and its base (or a glyph cursively joined to that base)
+//                             nearBase v near (the smaller field)
 //   5. the fields themselves - empty / missing near field, bounding boxes that say "far away", fields that sit somewhere
 //                              other than where the glyph is drawn
 // Only pairs in DIFFERENT cursive runs are shown unless ONLY_DIFFERENT_RUN is false (a mark counts as part of the run of
@@ -20,6 +22,7 @@
   const ONLY_DIFFERENT_RUN = true;          // false = every overlapping pair
   const MAX_GAP = 0;                        // outline distance counted as "overlapping" (0 = crossing, touching or nested)
   const TOLERANCE = 2;                      // font units: allowed difference between the force-field box and the placed box
+  const COUNT_RULES = true;                 // also count, over the whole word list, the words each "overlaps" rule matches
 
   // ---- helpers ----------------------------------------------------------------------------------
   const fmt = (v) => Math.round(v);
@@ -95,6 +98,9 @@
     const sf = hbg.addGlyphFieldsToResult(hb);
     const gfs = sf.hb.map(e => e.gf);
     const rows = [];
+    const ruleMatches = fff.findOverlapMatches(hb);
+    const attachedMarks = new Set((mk?.marks ?? []).map(pair => pair[0]));
+    const allowsCluster = (gid) => fff.getGlyphData(gid)?.clusterOverlap ?? fff.defaults.clusterOverlap;
     try {
       // field sanity, once per glyph
       const fieldRows = pw.glyphs.filter(g => g.outline).map(g => {
@@ -121,26 +127,29 @@
           const i = A.i, j = B.i, ga = gfs[i], gb = gfs[j];
           const nearA = ga.getField('near'), nearB = gb.getField('near');
           // which branch of processPair the pair takes
-          const mp = mk && mk.findPair(i, j);
-          const cl = hb[i].cl === hb[j].cl && !!(fff.getGlyphData(A.g)?.cl || fff.getGlyphData(B.g)?.cl);
+          const mp = fff.findMarkBase(i, j, mk, cur);               // [mark, glyph it is tested against]
+          // as isClusterOverlap in processPair: same cluster, either is an attached mark, and BOTH glyphs allow it
+          const cl = hb[i].cl === hb[j].cl && (attachedMarks.has(i) || attachedMarks.has(j)) &&
+                     !!(allowsCluster(A.g) && allowsCluster(B.g));
           let path, used = null;
           let ruleNote = '';
+          const hits = ruleMatches.filter(m => m.indices.includes(i) && m.indices.includes(j));
           if (cur && cur.hasPair(i, j)) path = 'SKIPPED: same cursive set';
-          else if (fff.glyphsCanOverlap(A.g, B.g)) {
+          else if (hits.length) {
             path = 'SKIPPED: JSON "overlaps" rule';
-            // which rule(s) let it through
-            ruleNote = fff.overlaps.map((set, k) => ({ set, k })).filter(({ set }) => set.has(A.g) && set.has(B.g))
-              .map(({ set, k }) => `overlaps[${k}] = ${set.src} (${set.size} glyphs)`).join('; ');
+            // which rule(s) let it through, and the run of glyphs each matched
+            ruleNote = hits.map(m => `overlaps[${m.rule}] = ${fff.overlaps[m.rule].src} (matched #${m.indices.join(' #')})`)
+              .join('; ');
           }
-          else if (mp && (i === mp[1] || j === mp[1] || cur?.hasPair(i, mp[1]) || cur?.hasPair(j, mp[1]))) {
-            path = 'mark v its base (nearBase x near)';
+          else if (mp) {
+            path = 'mark v its base or a glyph joined to it (nearBase x near)';
             const mark = i === mp[0] ? ga : gb, base = i === mp[0] ? gb : ga;
             const nbf = mark.getField('nearBase');
             used = nbf ? hit(nbf, base.getField('near')) : hit(mark.getField(), base.getField('near'));
           } else if (fff.glyphInBars(A.g) && fff.glyphInBars(B.g)) {
             path = 'bar (nearBar x nearBar)';
             used = hit(ga.getField('nearBar'), gb.getField('nearBar'));
-          } else if (mp && cl) path = 'SKIPPED: cluster overlap';
+          } else if (cl) path = 'SKIPPED: cluster overlap';
           else { path = 'near x near'; used = hit(nearA, nearB); }
           const nearNear = hit(nearA, nearB);                                  // what it would be with no exemption
           const glyphGlyph = hit(ga.getField(), gb.getField());
@@ -181,6 +190,14 @@
     console.groupEnd();
   }
 
-  console.log('Result kept in window.__ffDiag (per word: problems, quality, per-glyph fields, per-pair rows).');
+  if (COUNT_RULES && fff.overlaps.length) {
+    const shaped = wordList.list.filter(e => e.hb).map(e => hbs.applyDeltaArray(e.hb, e.delta));
+    out.rules = fff.countOverlapMatches(shaped);
+    const unused = out.rules.map((r, k) => ({ rule: k, entry: r.src, words: r.words })).filter(r => !r.words);
+    console.log(`"overlaps": ${out.rules.length - unused.length} of ${out.rules.length} rules match at least one of ${shaped.length} shaped words`);
+    if (unused.length) { console.log('rules that match no word:'); console.table(unused); }
+  }
+
+  console.log('Result kept in window.__ffDiag (per word: problems, quality, per-glyph fields, per-pair rows; words per rule).');
   return out;
 })();
