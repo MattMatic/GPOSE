@@ -1,5 +1,8 @@
 Changes
 -------
+# 2026-12-04
++ "Save ZIP" now checks for Duplicate Glyph Sequences with different deltas first, lists them, and asks before saving; Cancel can put the words in the Pattern List (gpos-miner stops on the same check)
+
 # 2026-11-01
 + Added console/consistency.js (ConsistencyCheck, js/consistency-check.js) - flags marks and base advances that differ from the same glyph in the same context across the list, edited or not, and reports rule candidates
 + Added js/placement-core.js (PlacementCore) - helpers shared by the Placement panel and the consistency check

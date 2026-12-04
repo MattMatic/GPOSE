@@ -991,9 +991,11 @@ async function saveHarfBuzzData(options={}) {
     emptyDelta=false,      // write an empty data/delta.json instead of the real one
                             // (required when wordIndices is a subset - a delta entry for a
                             // word absent from this ZIP's harfbuzz.json crashes gpos-miner's reader)
+    checkDuplicates=!emptyDelta, // warn before saving if duplicate glyph sequences carry different deltas
     fileNameHint='gpose',
   } = options;
   const indices = wordIndices ?? Array.from({length: wordList.length()}, (_,i)=>i);
+  if (checkDuplicates && !(await confirmDuplicatesBeforeSave(indices))) return;
   const zip = new JSZip();
   const RTL = String.fromCodePoint(0x2190);
   let txt = '';
@@ -2518,6 +2520,42 @@ async function doFindZeroDeltaWords(event) {
   showStatistics();
 }
 
+// "Save ZIP" pre-save check. Words that shape to the same visible glyph sequence
+// (typically a ZWNJ/ZWJ twin, or a different mark order) but carry different deltas
+// cannot all be mined: gpos-miner strips ZWNJ/ZWJ, sees one sequence with two
+// values, and stops at its own pre-flight check. Tell the font designer now.
+// Counts only real differences: an unset delta and an explicit 0 are the same to the miner.
+// Returns true to go on saving, false to cancel.
+async function confirmDuplicatesBeforeSave(indices) {
+  const clusters = await findDuplicateClusters(wordList, hbs, { indices });
+  const effective = v => v ?? 0;
+  const bad = clusters.filter(r => r.mismatches.some(mm => mm.glyphs.some(g =>
+    effective(g.a.dx) !== effective(g.b.dx) || effective(g.a.dy) !== effective(g.b.dy) || effective(g.a.ax) !== effective(g.b.ax))));
+  if (bad.length === 0) return true;
+
+  lastDuplicateResults = clusters; // the Duplicate Glyph Sequences panel now shows this scan
+  showDupSummary();
+
+  const IGN = {0x200C:'ZWNJ', 0x200D:'ZWJ', 0x034F:'CGJ', 0x00AD:'SHY', 0x200B:'ZWSP', 0x200E:'LRM', 0x200F:'RLM', 0x2060:'WJ', 0xFEFF:'ZWNBSP'};
+  const visible = w => [...w].map(ch => IGN[ch.codePointAt(0)] ? `<${IGN[ch.codePointAt(0)]}>` : ch).join('');
+  const nWords = bad.reduce((n, r) => n + r.indices.length, 0);
+  const LIST = 12;
+  const sample = bad.slice(0, LIST).map(r => '   ' + r.words.map(visible).join('   /   ')).join('\n');
+  const more = bad.length > LIST ? `\n   ... and ${bad.length - LIST} more` : '';
+  const msg =
+    `WARNING: ${bad.length} duplicate glyph sequence(s) with DIFFERENT deltas (${nWords} words):\n\n` +
+    `${sample}${more}\n\n` +
+    `These words shape to the same glyphs (e.g. a ZWNJ/ZWJ twin), so gpos-miner cannot give them ` +
+    `different values: one of each will come out wrong, and the miner will stop at its pre-flight check.\n\n` +
+    `OK = save the ZIP anyway\nCancel = do not save (fix them first: Pattern Operations > Duplicate Glyph Sequences)`;
+  if (window.confirm(msg)) return true;
+
+  if (window.confirm(`Replace the Pattern List with these ${nWords} words?`)) {
+    setPatternList(bad.flatMap(r => r.indices), false);
+  }
+  return false;
+}
+
 // Export the current Pattern List as a ZIP the GPOS Pattern Miner can read directly:
 // fontinfo.json + harfbuzz.json for just these words, with an empty delta.json (these
 // words have no meaningful delta yet - that's what the miner's "apply rules" mode produces).
@@ -2722,6 +2760,10 @@ async function doDupScan() {
   btnDupAddToPattern.disabled = true;
   divDupSummary.innerHTML = '<i>Scanning...</i>';
   lastDuplicateResults = await findDuplicateClusters(wordList, hbs);
+  showDupSummary();
+}
+
+function showDupSummary() {
   const mismatchCount = lastDuplicateResults.filter(r => r.mismatches.length > 0).length;
   const ignorableCount = lastDuplicateResults.filter(r => r.cause === 'ignorable').length;
   const otherCount = lastDuplicateResults.filter(r => r.cause === 'other').length;
@@ -3323,7 +3365,7 @@ let inpPatternMRU = TextareaMRU.attach(inpPattern, {
 
 </script>
 
-<br/>2026-12-03 0939
+<br/>2026-12-04 0924
 </body>
 
 
