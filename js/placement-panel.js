@@ -1023,5 +1023,17 @@ const PlacementPanel = (() => {
     markCurrent();
   }
 
-  return { show, hide, toggle, onRender, plot, _test: { compileMatcher, collect, buildCharts, buildPattern, familyText, fam, form, tierOf, GROUPS } };
+  // Words were deleted: the plot and selection hold word positions, so rebuild them
+  function onWordsRemoved() {
+    if (!panel) return;
+    state.sel.clear();
+    state.selSnapshot = null;
+    state.pattern = null;
+    state.glyphWord = state.sigWord = -1;
+    q('.pp-patbox').style.display = 'none';
+    q('.pp-prevout').textContent = '';
+    if (panel.style.display === 'flex') plot(); // a hidden panel re-plots when shown
+  }
+
+  return { show, hide, toggle, onRender, plot, onWordsRemoved, _test: { compileMatcher, collect, buildCharts, buildPattern, familyText, fam, form, tierOf, GROUPS } };
 })();

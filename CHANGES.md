@@ -1,5 +1,9 @@
 Changes
 -------
+# 2026-12-05
++ Apply Mined Rules: new mode "Fill missing components only" - writes the value Replace would write, but only into dx/dy/ax components that are unset or 0, keeping existing values; reports the words where a kept value differs from the rules, with a "Conflict words to Pattern List" button
++ "Save GPOSE Changes for Pattern List" - saves only the Pattern List words, including those with no delta, so "Load GPOSE Changes" resets exactly those words (untick Append New Words / No Delta only)
+
 # 2026-12-04
 + "Save ZIP" now checks for Duplicate Glyph Sequences with different deltas first, lists them, and asks before saving; Cancel can put the words in the Pattern List (gpos-miner stops on the same check)
 

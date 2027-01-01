@@ -945,6 +945,7 @@ function createDeltaJson(use5 = true, deltaOptions = {}) {
       count: wordList.length(),
     },
   }
+  if (deltaOptions.indices) gpose.words.subset = deltaOptions.indices.length; // a Pattern List save
   if (use5)
     return JSON5.stringify(gpose, null, 1);
   else
@@ -954,6 +955,19 @@ function createDeltaJson(use5 = true, deltaOptions = {}) {
 function saveDeltaFile() {  
   const json = createDeltaJson();
   saveTextToFile(json, `gpos-editor.${FontTagForFilename()}.${DateTimeForFilename()}.gpose`);
+}
+
+// Save only the Pattern List words, including those with no delta (as empty entries).
+// Loading it back with "Load GPOSE Changes" (Append New Words / No Delta only unticked)
+// resets exactly these words to their saved state and leaves every other word alone.
+function saveDeltaFilePatternList() {
+  const list = getPatternList();
+  if (!list || list.length === 0) {
+    window.alert('Pattern List is empty');
+    return;
+  }
+  const json = createDeltaJson(true, {indices: list, includeEmpty: true});
+  saveTextToFile(json, `gpos-editor.${FontTagForFilename()}.${DateTimeForFilename()}.pattern-list.gpose`);
 }
 
 async function createFontInfoObject() {
@@ -2454,6 +2468,71 @@ function toggleShowBefore(e) {
 
 const patternBins = [];
 
+// Completely remove words from the word list, along with their changes. Words are held
+// by position all over the place, so every holder is remapped (or its results dropped).
+function removeWordsFromList(indices) {
+  const list = Array.from(new Set(indices)).filter(i => wordList.get(i));
+  if (list.length === 0) return false;
+  if (list.length >= wordList.length()) {
+    window.alert('Cannot delete every word in the word list');
+    return false;
+  }
+  const SHOW = 12;
+  const names = list.slice(0, SHOW).map(i => '   ' + wordList.get(i).getWord()).join('\n');
+  const more = list.length > SHOW ? `\n   ... and ${list.length - SHOW} more` : '';
+  const edited = list.filter(i => wordList.get(i).hasDelta()).length;
+  if (!window.confirm(`Delete ${list.length} word(s) from the word list?\n\n${names}${more}\n\n` +
+    (edited ? `${edited} of them have changes, which will be lost.\n` : '') +
+    `This cannot be undone.`)) return false;
+
+  const remap = wordList.removeWords(list);
+  if (!remap) return false;
+  const remapAll = (a) => a.map(remap).filter(i => i >= 0);
+
+  patternBins.forEach(bin => { if (bin?.list) bin.list = remapAll(bin.list); });
+
+  // Breadcrumbs are 1-based
+  const crumbs = remapAll(breadCrumbs.map(n => n - 1)).map(i => i + 1);
+  breadCrumbs.splice(0, breadCrumbs.length, ...crumbs);
+
+  lastApplyConflictIndices = remapAll(lastApplyConflictIndices);
+  if (!lastApplyConflictIndices.length) btnApplyConflictsToPatternList.style.display = 'none';
+
+  // Duplicate clusters may no longer be duplicates: scan again
+  lastDuplicateResults = null;
+  divDupSummary.innerHTML = '<i>Not scanned yet</i>';
+  btnDupAddToPattern.disabled = true;
+  updateDupFilterCount();
+
+  radClassPattern.disabled = wordList.filtered.pattern.length == 0;
+  if (radClassPattern.disabled && radClassPattern.checked) {
+    radClassAll.checked = true;
+    updateClassChoice();
+  }
+
+  if (typeof JsonEditorPanel !== 'undefined') JsonEditorPanel.onWordsRemoved();
+  if (typeof PlacementPanel !== 'undefined') PlacementPanel.onWordsRemoved();
+  if (typeof ProximityPanel !== 'undefined') ProximityPanel.onWordsRemoved();
+
+  window.localStorage.setItem('index', wordList.getCurrentIndex(true));
+  refreshSVG(null, null, true);
+  showTrafficLights();
+  showStatistics();
+  return true;
+}
+
+function doDeleteCurrentWord() {
+  removeWordsFromList([wordList.getCurrentIndex()]);
+}
+
+function doDeletePatternWords() {
+  if (!getPatternList().length) {
+    window.alert('The Pattern List is empty');
+    return;
+  }
+  if (removeWordsFromList(getPatternList())) dlgPatternOperations.close();
+}
+
 function getPatternList() {
   return wordList.filtered.pattern ?? [];
 }
@@ -2691,10 +2770,13 @@ async function doApplyRulesToPatternList() {
     return;
   }
   const onlyEmpty = radApplyOnlyEmpty.checked;
+  const fillMissing = radApplyFillMissing.checked;
   const rulesByGID = buildRulesByGID(loadedRules.patterns);
   const ignorableGids = getIgnorableGidsForCurrentFont();
 
   let wordsTouched = 0, wordsSkipped = 0, glyphsTouched = 0;
+  let componentsFilled = 0, componentsConflict = 0;
+  const conflictIndices = [];
   await progressPanel.start(list.length, 'Applying Mined Rules', true);
   for (let i=0; i<list.length; i++) {
     await progressPanel.setProgress(i);
@@ -2707,7 +2789,7 @@ async function doApplyRulesToPatternList() {
     // (and counted) even if replace mode clears a delta but no rule ends up matching -
     // that clear is itself a real change and we.ev must not be left reflecting the old one.
     let wordChanged = false;
-    if (!onlyEmpty && we.hasDelta()) {
+    if (!onlyEmpty && !fillMissing && we.hasDelta()) {
       we.clearDelta();
       wordChanged = true;
     }
@@ -2727,19 +2809,39 @@ async function doApplyRulesToPatternList() {
       const l = nativeToDispatch.get(leaderNative);
       if (f !== undefined && l !== undefined) dispatchMarkPairs.push([f, l]);
     }
+    // Fill missing: compute exactly what Replace would write (the word's existing delta
+    // is NOT used for mark propagation, as if it had been cleared), then write only
+    // into components that are unset or 0. So a filled value always equals the
+    // rules' own result, whatever the designer has set elsewhere in the word.
+    const getExisting = fillMissing
+      ? () => undefined
+      : (dispatchIdx) => we.delta[toNativeIdx[dispatchIdx]];
     const vrs = dispatchMarkPairs.length > 0
-      ? propagateMarkAttachment(rawVrs, dispatchMarkPairs, (dispatchIdx) => we.delta[toNativeIdx[dispatchIdx]])
+      ? propagateMarkAttachment(rawVrs, dispatchMarkPairs, getExisting)
       : rawVrs;
 
+    let wordConflict = false;
     for (const [dispatchIdx, corr] of vrs) {
       const nativeIdx = toNativeIdx[dispatchIdx];
       let touchedThisGlyph = false;
       // ay is dropped - GPOSE's own delta model/save-load round-trip doesn't persist it either
-      if (corr.dx) { we.updateDelta(nativeIdx, 'dx', corr.dx); touchedThisGlyph = true; }
-      if (corr.dy) { we.updateDelta(nativeIdx, 'dy', corr.dy); touchedThisGlyph = true; }
-      if (corr.ax) { we.updateDelta(nativeIdx, 'ax', corr.ax); touchedThisGlyph = true; }
+      for (const c of ['dx', 'dy', 'ax']) {
+        const v = corr[c];
+        if (!v) continue;
+        if (fillMissing) {
+          const cur = we.getDelta(nativeIdx, c);
+          if ((typeof cur === 'number') && (cur !== 0)) {
+            if (cur !== v) { componentsConflict++; wordConflict = true; }
+            continue; // keep the existing value
+          }
+          componentsFilled++;
+        }
+        we.updateDelta(nativeIdx, c, v);
+        touchedThisGlyph = true;
+      }
       if (touchedThisGlyph) { glyphsTouched++; wordChanged = true; }
     }
+    if (wordConflict) conflictIndices.push(idx);
     if (wordChanged) {
       we.evaluate(wordList, evaluateOptions);
       wordsTouched++;
@@ -2751,7 +2853,24 @@ async function doApplyRulesToPatternList() {
   refreshSVG(null, null, true);
   showTrafficLights();
   showStatistics();
-  divApplyRulesResult.innerText = `Applied to ${wordsTouched} word(s), ${glyphsTouched} glyph(s) adjusted. ${wordsSkipped} word(s) skipped (already had a delta).`;
+  if (fillMissing) {
+    lastApplyConflictIndices = conflictIndices;
+    btnApplyConflictsToPatternList.style.display = conflictIndices.length ? '' : 'none';
+    divApplyRulesResult.innerText = `Filled ${componentsFilled} component(s) in ${glyphsTouched} glyph(s) of ${wordsTouched} word(s). ` +
+      `${componentsConflict} existing component(s) kept where they differ from the rules, in ${conflictIndices.length} word(s).`;
+  } else {
+    lastApplyConflictIndices = [];
+    btnApplyConflictsToPatternList.style.display = 'none';
+    divApplyRulesResult.innerText = `Applied to ${wordsTouched} word(s), ${glyphsTouched} glyph(s) adjusted. ${wordsSkipped} word(s) skipped (already had a delta).`;
+  }
+}
+
+// Words where "Fill missing components only" kept an existing value that differs
+// from the rules - for hand-picking.
+let lastApplyConflictIndices = [];
+function doApplyConflictsToPatternList() {
+  if (!lastApplyConflictIndices.length) return;
+  setPatternList(lastApplyConflictIndices, false);
 }
 
 let lastDuplicateResults = null;
@@ -3002,6 +3121,8 @@ function buildPatternBins() {
   <br/><button id='btnPatternListCopy'>Copy to Clipboard</button>
   <br/><button id='btnDownloadList'>Download to file</button>
   <br/><button id='btnDownloadPatternListForMining' title='ZIP for the GPOS Pattern Miner: fontinfo.json + harfbuzz.json for these words, no deltas'>Download for GPOS Pattern Miner</button>
+  <br/><button id='btnSaveDeltaPatternList' onclick='saveDeltaFilePatternList();' title='Save only the Pattern List words, including those with no delta, so that Load GPOSE Changes resets exactly these words'>Save GPOSE Changes for Pattern List</button>
+  <br/><button id='btnDeletePatternWords' onclick='doDeletePatternWords();' style='background-color:#faa;' title='Remove the Pattern List words, and their changes, from the word list altogether'>Delete these words from the word list</button>
 
   <h3>Apply Mined Rules</h3>
   <button id='btnLoadRulesFile'>Load Rules JSON&hellip;</button>
@@ -3013,9 +3134,13 @@ function buildPatternBins() {
     <tr>
       <td colspan=2><input type='radio' name='radApplyMode' id='radApplyReplace' value='replace'><label for='radApplyReplace'>Replace existing delta</label></td>
     </tr>
+    <tr>
+      <td colspan=2><input type='radio' name='radApplyMode' id='radApplyFillMissing' value='fillMissing'><label for='radApplyFillMissing' title='Writes the value Replace would write, but only into components (dx, dy, ax) that are unset or 0. Non-zero values already there are kept; where they differ from the rules they are counted as conflicts.'>Fill missing components only (keep existing values)</label></td>
+    </tr>
   </table>
   <button id='btnApplyRulesToPatternList' disabled title='Applies to the current Pattern List'>Apply to Pattern List</button>
   <div id='divApplyRulesResult' style='font-size:11px;margin-top:4px;'></div>
+  <button id='btnApplyConflictsToPatternList' style='display:none' title='Replace the Pattern List with the words where an existing value differs from the rules'>Conflict words to Pattern List</button>
 
   <h3>Pattern Bins</h3>
   <div id='divPatternBins'></div>
@@ -3146,7 +3271,7 @@ function buildPatternBins() {
         <td><button id='btnPrev'  accesskey='2'>Prev (Alt-2)</button></td>
         <td><button id='btnNext'  accesskey='3'>Next (Alt-3)</button></td>
         <td><button id='btnLast'  accesskey='4'>Last (Alt-4)</button></td>
-        <td>&nbsp;</td>
+        <td align='center'><button id='btnDeleteWord' onclick='doDeleteCurrentWord();' title='Remove this word, and its changes, from the word list'>Delete word</button></td>
         <td align='center'>
           <button id='btnPatternDialogShow'>...</button>
         </td>
@@ -3342,6 +3467,7 @@ patchEventClick(doPatternListCopy, [btnPatternListCopy]);
 patchEventClick(doDownloadPatternListForMining, [btnDownloadPatternListForMining]);
 patchEventClick(doLoadRulesFile, [btnLoadRulesFile]);
 patchEventClick(doApplyRulesToPatternList, [btnApplyRulesToPatternList]);
+patchEventClick(doApplyConflictsToPatternList, [btnApplyConflictsToPatternList]);
 patchEventClick(doPatternDialogShow, [btnPatternDialogShow]);
 
 patchEventClick(doDupScan, [btnDupScan]);
@@ -3365,7 +3491,7 @@ let inpPatternMRU = TextareaMRU.attach(inpPattern, {
 
 </script>
 
-<br/>2026-12-04 0924
+<br/>2027-01-01 1229
 </body>
 
 

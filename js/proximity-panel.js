@@ -389,5 +389,16 @@ const ProximityPanel = (() => {
   function hide() { if (panel) panel.style.display = 'none'; }
   function toggle() { if (panel && panel.style.display === 'flex') hide(); else show(); }
 
-  return { show, hide, toggle };
+  // Words were deleted: the results hold word positions, so drop them
+  function onWordsRemoved() {
+    if (!panel) return;
+    state.hits = [];
+    state.words = [];
+    q('.px-results').innerHTML = '';
+    panel.querySelectorAll('.px-pl').forEach(b => { b.disabled = true; });
+    setStatus('Words were deleted: scan again.');
+    updateListLabel();
+  }
+
+  return { show, hide, toggle, onWordsRemoved };
 })();

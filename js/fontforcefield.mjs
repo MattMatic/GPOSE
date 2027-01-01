@@ -347,6 +347,10 @@ class FontForceField {
     // Merge all collisions found above with a single batch union call each.
     const collisions = CPaths64.unionOf(collisionParts);
     const collisionsGlyphs = CPaths64.unionOf(collisionsGlyphsParts);
+    // The per-pair intersections are copied into the unions: free their WASM memory now. Left to the GC
+    // (FinalizationRegistry), they pile up during long synchronous loops until Clipper2's heap aborts.
+    for (const part of collisionParts) part.freePath();
+    for (const part of collisionsGlyphsParts) part.freePath();
 
     // Now count the islands to see if we have "Far" situations
     const islandsBase = overallFar.getArea(FAR_MIN_ISLAND_AREA);
