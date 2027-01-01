@@ -488,5 +488,11 @@ const JsonEditorPanel = (() => {
     if (ta) { ta.value = text; updateStaleStatus(); showResults(); updateButtons(); }
   }
 
-  return { show, hide, toggle, onExternalLoad, isPreviewing, beforeEvaluate };
+  // Words were deleted: the Test results hold word positions, so drop them
+  function onWordsRemoved() {
+    testResult = null;
+    if (ta) { showResults(); updateStaleStatus(); }
+  }
+
+  return { show, hide, toggle, onExternalLoad, isPreviewing, beforeEvaluate, onWordsRemoved };
 })();

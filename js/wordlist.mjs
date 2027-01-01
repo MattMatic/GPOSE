@@ -244,6 +244,42 @@ class WordList {
     });
   }
   length() { return this.list.length; }
+  /*
+   * Remove words for good (with their deltas). Everything that refers to a word by
+   * position must be remapped with the returned function: old index -> new index,
+   * or -1 for a removed word. The Pattern List, filtered lists and current position
+   * are handled here. Returns null if nothing was removed; the list is never emptied.
+   */
+  removeWords(indices) {
+    const drop = new Set(indices.filter(i => this.list[i]));
+    if ((drop.size === 0) || (drop.size >= this.list.length)) return null;
+    this.leavingCurrentEntry();
+
+    const newIndex = [];
+    const kept = [];
+    this.list.forEach((entry, i) => {
+      if (drop.has(i)) {
+        newIndex[i] = -1;
+        this.map.delete(entry.w);
+      } else {
+        newIndex[i] = kept.length;
+        entry._index = kept.length;
+        kept.push(entry);
+      }
+    });
+    const remap = (i) => newIndex[i] ?? -1;
+
+    // Stay on the current word, or else land on the next one that survives
+    const current = this.currentIndex;
+    let survivorsBefore = 0;
+    for (let i=0; i<current; i++) if (!drop.has(i)) survivorsBefore++;
+    this.currentIndex = Math.min(survivorsBefore, kept.length - 1);
+
+    this.list = kept;
+    this.filtered.pattern = this.filtered.pattern.map(remap).filter(i => i >= 0);
+    this.buildStatistics(); // rebuilds all, collision, near, kerning, maybe and edited
+    return remap;
+  }
   get(index) {
     return this.list[index];
   }
@@ -364,10 +400,15 @@ class WordList {
    *   directions, keeps a ZIP export from carrying a value nothing downstream
    *   ever uses, so it stops showing up as a spurious diff in comparisons.
    */
+  // indices:      only these words (e.g. the Pattern List); default = every word
+  // includeEmpty: also write words with no delta, as {w, d:[]}, so that loading the
+  //               file resets them too ("Load GPOSE Changes" clears each listed word's
+  //               delta before applying; words absent from the file are left alone)
   createDeltaArrayForSave(options={}) {
-    const { stripFinalGlyphAx=false } = options;
+    const { stripFinalGlyphAx=false, indices=undefined, includeEmpty=false } = options;
     const da = [];
-    this.list.forEach(we=> {
+    const entries = indices ? indices.map(i => this.list[i]).filter(Boolean) : this.list;
+    entries.forEach(we=> {
       if (we.delta) {
         const delta = [];
         const finalIdx = we.delta.length - 1;
@@ -379,7 +420,7 @@ class WordList {
           if (de.dy) { diff = true; den.dy = de.dy; }
           if (diff) delta.push(den);
         });
-        if (delta.length > 0) {
+        if ((delta.length > 0) || includeEmpty) {
           da.push({
             w: we.w,
             d: delta,
